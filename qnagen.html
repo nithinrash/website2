@@ -386,26 +386,7 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
-                    <p class="small">For direct API testing, your key is stored in this browser and sent to Krutrim from this page.</p>
-                    <div class="mb-3">
-                        <label for="cfg-api-key" class="form-label small fw-bold">Krutrim API Key</label>
-                        <input type="password" id="cfg-api-key" class="form-control form-control-sm" placeholder="Enter Krutrim API key...">
-                        <div class="form-text small">Get a key from <a href="https://cloud.olakrutrim.com" target="_blank" rel="noopener">cloud.olakrutrim.com</a>. Saved locally in your browser.</div>
-                    </div>
-                    <div class="mb-3">
-                        <label for="cfg-model" class="form-label small fw-bold">Model</label>
-                        <select id="cfg-model" class="form-select form-select-sm">
-                            <option value="gpt-oss-120b">gpt-oss-120b (Default)</option>
-                            <option value="Krutrim-spectre-v2">Krutrim-spectre-v2</option>
-                            <option value="Meta-Llama-3.1-70B-Instruct">Meta-Llama-3.1-70B-Instruct</option>
-                            <option value="Meta-Llama-3.1-8B-Instruct">Meta-Llama-3.1-8B-Instruct</option>
-                            <option value="Mistral-7B-Instruct">Mistral-7B-Instruct</option>
-                        </select>
-                    </div>
-                    <div class="mb-3">
-                        <label for="cfg-proxy-url" class="form-label small fw-bold">Cloudflare Proxy URL</label>
-                        <input type="url" id="cfg-proxy-url" class="form-control form-control-sm" placeholder="https://hurup-groq-proxy.nkrash91.workers.dev">
-                    </div>
+                    <p class="small">Quiz requests use the shared secure service. Your browser does not need an API key.</p>
                 </div>
                 <div class="modal-footer">
                     <button type="button" id="cfg-reset-btn" class="btn btn-sm btn-outline-secondary">Reset to Default</button>
@@ -420,8 +401,6 @@
 
         /* =================== CONFIG =================== */
         const CLOUDFLARE_AI_URL = 'https://hurup-groq-proxy.nkrash91.workers.dev';
-        const KRUTRIM_DIRECT_URL = 'https://cloud.olakrutrim.com/v1/chat/completions';
-        const KRUTRIM_API_KEY = 'w6GJYI4lDjOEXmlzedEhghic_';
         const MODEL = 'gpt-oss-120b';
         const AI_REQUEST_TIMEOUT_MS = 180000;
         const AI_MAX_TOKENS = 2048;
@@ -706,7 +685,7 @@
         function savedSetting(name) {
             try { return localStorage.getItem(name) || ''; } catch { return ''; }
         }
-        let connection = { endpoint: KRUTRIM_DIRECT_URL, model: savedSetting('HURUP_AI_MODEL') || MODEL, key: KRUTRIM_API_KEY };
+        let connection = { endpoint: CLOUDFLARE_AI_URL, model: MODEL, key: '' };
 
         async function completionText(response) {
             const contentType = response.headers.get('Content-Type') || '';
@@ -745,8 +724,9 @@
 
         async function krutrimChat(messages, jsonMode = false) {
             const { endpoint, model, key } = connection;
-            if (!key || key === 'PASTE_YOUR_KEY_HERE') throw new Error('Add your Krutrim API key to the KRUTRIM_API_KEY constant in qnagen.html.');
-            const headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key };
+            const headers = key
+                ? { 'Content-Type': 'application/json', 'X-User-Api-Key': key }
+                : { 'Content-Type': 'text/plain;charset=UTF-8' };
             const body = JSON.stringify({
                 model, messages, stream: true, max_tokens: AI_MAX_TOKENS,
                 temperature: jsonMode ? 0.15 : 0.35
@@ -757,7 +737,7 @@
                 let delay = 1000;
                 try {
                     const response = await fetch(endpoint, {
-                        method: 'POST', headers, body, signal: controller.signal
+                        method: 'POST', headers, body, credentials: 'omit', signal: controller.signal
                     });
                     if (response.ok) {
                         const text = await completionText(response);
@@ -779,9 +759,7 @@
                     if (!(error instanceof TypeError)) throw error;
                     if (attempt) {
                         if (navigator.onLine === false) throw new Error('You appear to be offline. Reconnect and retry.');
-                        throw new Error(key || endpoint !== CLOUDFLARE_AI_URL
-                            ? 'The browser could not reach the configured quiz service. Check the proxy in Settings or use the shared service.'
-                            : 'The browser could not reach the quiz service. Check your connection and retry.');
+                        throw new Error('The browser could not reach the configured quiz service. Check the service URL and network connection.');
                     }
                 } finally { clearTimeout(timeout); }
                 updateThinkingText('Reconnecting to the quiz service…');
@@ -1228,39 +1206,22 @@ ${sourceRules(sourceText)}`;
 
         /* =================== SETTINGS / STARTUP =================== */
         let settingsModal = null;
-        const customToggle = $('#cfg-custom');
-        const fields = $('#cfg-connection-fields');
-        customToggle.onchange = () => { fields.disabled = !customToggle.checked; };
         function openSettingsModal() {
             if (!window.bootstrap?.Modal) {
                 showToast('Settings could not load. You can still generate a quiz.');
                 return;
             }
             settingsModal = window.bootstrap.Modal.getOrCreateInstance($('#settingsModal'));
-            $('#cfg-api-key').value = KRUTRIM_API_KEY;
-            $('#cfg-model').value = connection.model;
             settingsModal.show();
         }
         $('#btn-settings').onclick = openSettingsModal;
-        function saveConnection(next) {
-            connection = next;
-            try {
-                localStorage.setItem('HURUP_KRUTRIM_API_KEY', next.key);
-                localStorage.setItem('HURUP_AI_MODEL', next.model);
-            } catch { /* The current tab can use the selection without persistent storage. */ }
-            settingsModal?.hide();
-            showToast('Direct Krutrim API settings saved');
-        }
         $('#cfg-save-btn').onclick = () => {
-            const model = $('#cfg-model').value || MODEL;
-            saveConnection({ key: KRUTRIM_API_KEY, model, endpoint: KRUTRIM_DIRECT_URL });
+            settingsModal?.hide();
+            showToast('The shared quiz service is ready to use.');
         };
         $('#cfg-reset-btn').onclick = () => {
-            try { localStorage.removeItem('HURUP_KRUTRIM_API_KEY'); localStorage.removeItem('HURUP_AI_MODEL'); } catch {}
-            connection = { endpoint: KRUTRIM_DIRECT_URL, model: MODEL, key: '' };
-            $('#cfg-api-key').value = '';
-            $('#cfg-model').value = MODEL;
-            showToast('Direct API settings cleared');
+            connection = { endpoint: CLOUDFLARE_AI_URL, model: MODEL, key: '' };
+            showToast('Using the shared quiz service.');
         };
         function applyTheme(theme) {
             document.documentElement.setAttribute('data-bs-theme', theme);
