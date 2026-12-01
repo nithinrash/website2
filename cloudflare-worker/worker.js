@@ -1,7 +1,7 @@
 /**
  * Hurup AI Proxy — Cloudflare Worker
  *
- * Forwards chat completions to Krutrim using the Worker's production secret.
+ * Forwards bounded chat completions to Krutrim using the Worker's production secret.
  *
  * SETUP:
  *   1. Create a Cloudflare Worker (e.g. "hurup-ai-proxy")
@@ -12,50 +12,109 @@
  *
  * HOW IT WORKS:
  *   - Client POSTs to this worker with the same body it would send to Krutrim.
- *   - An optional X-User-Api-Key header overrides the Worker secret. Browsers
- *     preflight requests with this header.
  *   - The worker forwards to Krutrim, streams the response back, and adds
- *     Access-Control-Allow-Origin: * so any origin can call it.
+ *     CORS headers for the site's approved origins.
+ *   - Configure a Cloudflare rate limit rule for this public endpoint.
  */
 
+const VERSION = '2026-12-01-1';
+const MODEL = 'gpt-oss-120b';
 const AI_ENDPOINT = 'https://cloud.olakrutrim.com/v1/chat/completions';
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_OUTPUT_TOKENS = 2048;
+const ALLOWED_ORIGINS = new Set([
+  'https://kineblox.com', 'https://www.kineblox.com',
+  'https://hurup.in', 'https://www.hurup.in',
+  'null', // Local file:// testing; any opaque-origin page can also send Origin: null.
+]);
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-User-Api-Key, Authorization',
-  'Access-Control-Expose-Headers': 'Retry-After',
-  'Access-Control-Max-Age': '86400',
-};
+function responseHeaders(origin) {
+  const headers = new Headers({
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Expose-Headers': 'Retry-After, X-Proxy-Version',
+    'Access-Control-Max-Age': '86400',
+    'Cache-Control': 'no-store',
+    'Vary': 'Origin',
+    'X-Proxy-Version': VERSION,
+  });
+  if (ALLOWED_ORIGINS.has(origin)) headers.set('Access-Control-Allow-Origin', origin);
+  return headers;
+}
 
 export default {
   async fetch(request, env) {
+    const origin = request.headers.get('Origin') || '';
+    const path = new URL(request.url).pathname;
+    if (origin && !ALLOWED_ORIGINS.has(origin)) {
+      return jsonResponse(403, { error: 'Origin is not allowed.' }, origin);
+    }
+    if (path !== '/' && path !== '/health') {
+      return jsonResponse(404, { error: 'Unknown proxy path.' }, origin);
+    }
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: responseHeaders(origin) });
+    }
+    if (request.method === 'GET') {
+      return jsonResponse(200, { status: 'ok', version: VERSION, provider: 'Krutrim', model: MODEL }, origin);
     }
 
-    if (request.method !== 'POST') {
-      return jsonResponse(405, { error: 'Method not allowed. Use POST.' });
+    if (request.method !== 'POST' || path !== '/') {
+      return jsonResponse(405, { error: 'Use POST / for quiz requests.' }, origin);
     }
 
-    const userKey = (request.headers.get('X-User-Api-Key') || '').trim();
-    const apiKey = userKey || (env.KRUTRIM_API_KEY || '').trim();
+    const apiKey = (env.KRUTRIM_API_KEY || '').trim();
 
     if (!apiKey) {
       return jsonResponse(503, {
         error: 'Quiz generation is unavailable because the site owner has not configured the Worker secret.'
-      });
+      }, origin);
     }
 
-    let body;
+    let raw;
     try {
-      body = await request.text();
-      const payload = JSON.parse(body);
-      if (!Array.isArray(payload?.messages) || payload.messages.length === 0) {
-        return jsonResponse(400, { error: 'A chat request must contain messages.' });
-      }
+      raw = await readBoundedBody(request);
     } catch {
-      return jsonResponse(400, { error: 'Invalid JSON body.' });
+      return jsonResponse(400, { error: 'Could not read the request body.' }, origin);
+    }
+    if (raw === null) {
+      return jsonResponse(413, { error: 'Quiz request is too large (limit 256 KiB).' }, origin);
+    }
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      return jsonResponse(400, { error: 'Invalid JSON body.' }, origin);
+    }
+    if (!payload || (payload.model && payload.model !== MODEL) || !Array.isArray(payload.messages) ||
+        payload.messages.length < 1 || payload.messages.length > 8 ||
+        !payload.messages.every(message => message && ['system', 'user'].includes(message.role) &&
+          typeof message.content === 'string' && message.content.trim())) {
+      return jsonResponse(400, { error: 'Request must use gpt-oss-120b with valid messages.' }, origin);
+    }
+    const maxTokens = payload.max_tokens === undefined ? 1024 : Number(payload.max_tokens);
+    if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > MAX_OUTPUT_TOKENS) {
+      return jsonResponse(400, { error: `max_tokens must be between 1 and ${MAX_OUTPUT_TOKENS}.` }, origin);
+    }
+    const temperature = payload.temperature === undefined ? 0.25 : Number(payload.temperature);
+    if (!Number.isFinite(temperature) || temperature < 0 || temperature > 1) {
+      return jsonResponse(400, { error: 'temperature must be between 0 and 1.' }, origin);
+    }
+    const body = JSON.stringify({
+      model: MODEL, messages: payload.messages, stream: payload.stream === true,
+      max_tokens: maxTokens, temperature, reasoning_effort: 'low'
+    });
+
+    // The binding is configured in wrangler.toml. It is approximate and keyed
+    // by Cloudflare's client IP because this public page has no user accounts.
+    if (env.QUIZ_RATE_LIMITER) {
+      try {
+        const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+        const { success } = await env.QUIZ_RATE_LIMITER.limit({ key: clientIp });
+        if (!success) return jsonResponse(429, { error: 'Too many quiz requests. Please wait one minute.' }, origin, '60');
+      } catch {
+        return jsonResponse(503, { error: 'Quiz rate limiting is temporarily unavailable.' }, origin);
+      }
     }
 
     // Forward to Krutrim
@@ -70,39 +129,74 @@ export default {
         signal: request.signal,
       });
 
-      const responseHeaders = new Headers(CORS_HEADERS);
+      const headers = responseHeaders(origin);
       const retryAfter = upstream.headers.get('Retry-After');
-      if (retryAfter) responseHeaders.set('Retry-After', retryAfter);
-      const contentType = upstream.headers.get('Content-Type') || '';
-      responseHeaders.set('Cache-Control', 'no-store');
-
-      // Gateway failures sometimes contain HTML. Return a readable error while
-      // preserving the status code for clients deciding whether to retry.
-      if (!upstream.ok && !contentType.toLowerCase().includes('json')) {
-        upstream.body?.cancel().catch(() => {});
-        responseHeaders.set('Content-Type', 'application/json');
-        const error = upstream.status === 524
-          ? 'The AI provider took too long to respond (HTTP 524).'
-          : `The AI provider returned HTTP ${upstream.status}.`;
-        return new Response(JSON.stringify({ error }), { status: upstream.status, headers: responseHeaders });
+      if (retryAfter) headers.set('Retry-After', retryAfter);
+      if (!upstream.ok) {
+        const errorBody = await upstream.text();
+        return jsonResponse(upstream.status, {
+          error: upstreamErrorMessage(upstream.status, errorBody),
+          provider: 'Krutrim', upstream_status: upstream.status
+        }, origin, retryAfter);
       }
 
       // Forward chunks as they arrive, including Server-Sent Events when the
       // client requests a streaming completion.
-      responseHeaders.set('Content-Type', contentType || 'application/json');
+      headers.set('Content-Type', upstream.headers.get('Content-Type') || 'application/json');
       return new Response(upstream.body, {
         status: upstream.status,
-        headers: responseHeaders,
+        headers,
       });
     } catch {
-      return jsonResponse(502, { error: 'The quiz service could not connect to the AI provider.' });
+      return jsonResponse(502, { error: 'The quiz service could not connect to Krutrim.' }, origin);
     }
   },
 };
 
-function jsonResponse(status, data) {
+function jsonResponse(status, data, origin, retryAfter) {
+  const headers = responseHeaders(origin);
+  headers.set('Content-Type', 'application/json; charset=utf-8');
+  if (retryAfter) headers.set('Retry-After', retryAfter);
   return new Response(JSON.stringify(data), {
     status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+    headers,
   });
+}
+
+async function readBoundedBody(request) {
+  const declared = Number(request.headers.get('Content-Length'));
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return null;
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let result = '';
+  let bytes = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      result += decoder.decode(value, { stream: true });
+    }
+    return result + decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function upstreamErrorMessage(status, body) {
+  let message = '';
+  try {
+    const data = JSON.parse(body);
+    const error = data.error;
+    message = typeof error === 'string' ? error : error?.message || data.message || data.detail || '';
+  } catch { /* Cloudflare may return an HTML error page. */ }
+  if (typeof message !== 'string' || !message.trim()) {
+    message = status === 524 ? 'Krutrim took too long to respond.' : `Krutrim returned HTTP ${status}.`;
+  }
+  return message.replace(/\s+/g, ' ').slice(0, 240);
 }
