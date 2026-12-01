@@ -1,25 +1,25 @@
 /**
  * Hurup AI Proxy — Cloudflare Worker
  *
- * Forwards bounded chat completions to Krutrim using the Worker's production secret.
+ * Forwards bounded chat completions to Gemini using the Worker's production secret.
  *
  * SETUP:
  *   1. Create a Cloudflare Worker (e.g. "hurup-ai-proxy")
  *   2. Paste this code into the worker editor
  *   3. Add a production secret (Settings → Variables and Secrets):
- *        KRUTRIM_API_KEY = <your-default-krutrim-token>
+ *        GEMINI_API_KEY = <your-Google-AI-Studio-API-key>
  *   4. Deploy
  *
  * HOW IT WORKS:
- *   - Client POSTs to this worker with the same body it would send to Krutrim.
- *   - The worker forwards to Krutrim, streams the response back, and adds
+ *   - Client POSTs an OpenAI-compatible chat completion request.
+ *   - The worker forwards to Gemini, streams the response back, and adds
  *     CORS headers for the site's approved origins.
  *   - Configure a Cloudflare rate limit rule for this public endpoint.
  */
 
-const VERSION = '2026-12-01-1';
-const MODEL = 'gpt-oss-120b';
-const AI_ENDPOINT = 'https://cloud.olakrutrim.com/v1/chat/completions';
+const VERSION = '2026-12-01-2';
+const MODEL = 'gemini-3.8-flash';
+const AI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_OUTPUT_TOKENS = 2048;
 const ALLOWED_ORIGINS = new Set([
@@ -56,14 +56,14 @@ export default {
       return new Response(null, { status: 204, headers: responseHeaders(origin) });
     }
     if (request.method === 'GET') {
-      return jsonResponse(200, { status: 'ok', version: VERSION, provider: 'Krutrim', model: MODEL }, origin);
+      return jsonResponse(200, { status: 'ok', version: VERSION, provider: 'Gemini', model: MODEL }, origin);
     }
 
     if (request.method !== 'POST' || path !== '/') {
       return jsonResponse(405, { error: 'Use POST / for quiz requests.' }, origin);
     }
 
-    const apiKey = (env.KRUTRIM_API_KEY || '').trim();
+    const apiKey = (env.GEMINI_API_KEY || '').trim();
 
     if (!apiKey) {
       return jsonResponse(503, {
@@ -90,7 +90,7 @@ export default {
         payload.messages.length < 1 || payload.messages.length > 8 ||
         !payload.messages.every(message => message && ['system', 'user'].includes(message.role) &&
           typeof message.content === 'string' && message.content.trim())) {
-      return jsonResponse(400, { error: 'Request must use gpt-oss-120b with valid messages.' }, origin);
+      return jsonResponse(400, { error: `Request must use ${MODEL} with valid messages.` }, origin);
     }
     const maxTokens = payload.max_tokens === undefined ? 1024 : Number(payload.max_tokens);
     if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > MAX_OUTPUT_TOKENS) {
@@ -100,9 +100,12 @@ export default {
     if (!Number.isFinite(temperature) || temperature < 0 || temperature > 1) {
       return jsonResponse(400, { error: 'temperature must be between 0 and 1.' }, origin);
     }
+    // Gemini counts its internal thinking against max_tokens. Reserve room for
+    // low-effort thinking so the page's requested visible answer is not empty.
+    const geminiTokenLimit = Math.min(maxTokens + 1024, 4096);
     const body = JSON.stringify({
       model: MODEL, messages: payload.messages, stream: payload.stream === true,
-      max_tokens: maxTokens, temperature, reasoning_effort: 'low'
+      max_tokens: geminiTokenLimit, temperature, reasoning_effort: 'low'
     });
 
     // The binding is configured in wrangler.toml. It is approximate and keyed
@@ -117,7 +120,7 @@ export default {
       }
     }
 
-    // Forward to Krutrim
+    // Forward to Gemini's OpenAI-compatible endpoint.
     try {
       const upstream = await fetch(AI_ENDPOINT, {
         method: 'POST',
@@ -136,7 +139,7 @@ export default {
         const errorBody = await upstream.text();
         return jsonResponse(upstream.status, {
           error: upstreamErrorMessage(upstream.status, errorBody),
-          provider: 'Krutrim', upstream_status: upstream.status
+          provider: 'Gemini', upstream_status: upstream.status
         }, origin, retryAfter);
       }
 
@@ -148,7 +151,7 @@ export default {
         headers,
       });
     } catch {
-      return jsonResponse(502, { error: 'The quiz service could not connect to Krutrim.' }, origin);
+      return jsonResponse(502, { error: 'The quiz service could not connect to Gemini.' }, origin);
     }
   },
 };
@@ -196,7 +199,7 @@ function upstreamErrorMessage(status, body) {
     message = typeof error === 'string' ? error : error?.message || data.message || data.detail || '';
   } catch { /* Cloudflare may return an HTML error page. */ }
   if (typeof message !== 'string' || !message.trim()) {
-    message = status === 524 ? 'Krutrim took too long to respond.' : `Krutrim returned HTTP ${status}.`;
+    message = status === 524 ? 'Gemini took too long to respond.' : `Gemini returned HTTP ${status}.`;
   }
   return message.replace(/\s+/g, ' ').slice(0, 240);
 }
