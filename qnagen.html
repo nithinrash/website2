@@ -379,12 +379,12 @@
         </div>
     </div>
 
-    <!-- Krutrim AI Settings Modal -->
+    <!-- Quiz Service Settings Modal -->
     <div class="modal fade" id="settingsModal" tabindex="-1" aria-labelledby="settingsModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title h6 fw-bold" id="settingsModalLabel"><i class="bi bi-gear-fill me-2 text-primary"></i>Krutrim AI & Proxy Settings</h5>
+                    <h5 class="modal-title h6 fw-bold" id="settingsModalLabel"><i class="bi bi-gear-fill me-2 text-primary"></i>Quiz Service Settings</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body">
@@ -403,7 +403,7 @@
 
         /* =================== CONFIG =================== */
         const CLOUDFLARE_AI_URL = 'https://hurup-groq-proxy.nkrash91.workers.dev';
-        const MODEL = 'gpt-oss-120b';
+        const MODEL = 'gemini-3.8-flash';
         const AI_REQUEST_TIMEOUT_MS = 180000;
         const AI_DRAFT_MAX_TOKENS = 1024;
         const AI_REVIEW_MAX_TOKENS = 1280;
@@ -417,10 +417,10 @@
             $('#toast-msg').textContent = message;
             clearTimeout(toastTimer);
             if (window.bootstrap?.Toast) {
-                window.bootstrap.Toast.getOrCreateInstance(toast).show();
+                window.bootstrap.Toast.getOrCreateInstance(toast, { delay: 1300, autohide: true }).show();
             } else {
                 toast.classList.add('show');
-                toastTimer = setTimeout(() => toast.classList.remove('show'), 4000);
+                toastTimer = setTimeout(() => toast.classList.remove('show'), 1300);
             }
         }
         const scrollChat = () => { $('#chat-scroll-area').scrollTop = $('#chat-scroll-area').scrollHeight; };
@@ -726,7 +726,7 @@
             return content;
         }
 
-        async function krutrimChat(messages, jsonMode = false, tokenLimit = null) {
+        async function quizServiceChat(messages, jsonMode = false, tokenLimit = null) {
             const { endpoint, model, key } = connection;
             const headers = key
                 ? { 'Content-Type': 'application/json', 'X-User-Api-Key': key }
@@ -933,7 +933,7 @@ ${sourceRules(sourceText)}`;
                 const user = `Return TSV rows numbered ${rowNumbers.join(', ')} in that order.`
                     + prior
                     + (correction ? `\nCorrect the previous batch: ${correction}` : '');
-                const raw = await krutrimChat([{ role: 'system', content: system }, { role: 'user', content: user }], false,
+                const raw = await quizServiceChat([{ role: 'system', content: system }, { role: 'user', content: user }], false,
                     attempt === 2 ? 1536 : AI_DRAFT_MAX_TOKENS);
                 if (sourceText && /^INSUFFICIENT_SOURCE/i.test(raw.trim())) {
                     throw new Error('The attachment needs more distinct facts to make a full quiz. Add another page or image and try again.');
@@ -968,7 +968,7 @@ Use a new answer that differs from every forbidden answer. Avoid adult, violent,
 ${sourceRules(sourceText)}`;
             let correction = '';
             for (let attempt = 1; attempt <= 2; attempt++) {
-                const raw = await krutrimChat([
+                const raw = await quizServiceChat([
                     { role: 'system', content: system },
                     { role: 'user', content: `Row number: ${number}. Sibling rows: ${JSON.stringify(siblings)}. Forbidden answers: ${JSON.stringify(forbidden)}.${correction}` }
                 ], false, attempt === 2 ? 1024 : 768);
@@ -994,7 +994,7 @@ ${sourceRules(sourceText)}`;
             let issues = [];
             for (let attempt = 1; attempt <= 2; attempt++) {
                 const correction = issues.length ? '\nCorrect these problems: ' + issues.slice(0, 8).join(' | ') : '';
-                const raw = await krutrimChat([
+                const raw = await quizServiceChat([
                     { role: 'system', content: system + correction },
                     { role: 'user', content: JSON.stringify(locked) }
                 ], true, attempt === 2 ? 2048 : AI_REVIEW_MAX_TOKENS);
