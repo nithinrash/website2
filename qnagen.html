@@ -957,31 +957,44 @@ ${sourceRules(sourceText)}`;
             const base = (number - 1) % 8 + 1;
             const siblingNumbers = [base, base + 8, base + 16].filter(value => value !== number);
             const siblings = rows.filter(row => siblingNumbers.includes(Number(row[0])));
+            const current = rows.find(row => Number(row[0]) === number);
             const forbidden = rows.filter(row => Number(row[0]) !== number).map(row => row[3]);
+            const forbiddenSet = new Set(forbidden.map(compact));
+            const usedClues = new Set(rows.filter(row => Number(row[0]) !== number && Number(row[0]) <= 16)
+                .map(row => compact(row[1])));
             const factual = number <= 16;
-            const system = `Replace exactly one classroom quiz row about ${JSON.stringify(topic)} for ages 6+.
-Return only one tab-separated row with four columns: number, clue, question, answer. No Markdown.
-Keep the same category as the two sibling rows. ${factual
-                ? 'Write one clear, safe 10–25 word factual question with a new 1–2 word clue of at most 15 characters. Do not reveal the new answer or its distinctive words in the clue or question.'
-                : 'This is a distractor row: write Confuser in column two and None in column three. Choose a plausible but incorrect answer for the sibling category.'}
-Use a new answer that differs from every forbidden answer. Avoid adult, violent, frightening or divisive content.
+            const system = `Replace one classroom quiz row about ${JSON.stringify(topic)} for ages 6+.
+Return JSON only: {"candidates":[{"number":${number},"clue":"...","question":"...","answer":"..."}, ...]}.
+Give three different candidates for row ${number}, all in the same category as its two sibling rows. ${factual
+                ? 'Each needs a distinct 1–2 word clue of at most 15 characters and a clear, safe 10–25 word factual question. Neither may reveal the answer.'
+                : 'Each is a distractor: use "Confuser" as clue and "None" as question, with a plausible but incorrect answer for the category.'}
+Never reuse any forbidden answer, including spelling or punctuation variants. The current answer is forbidden. Avoid adult, violent, frightening or divisive content.
 ${sourceRules(sourceText)}`;
-            let correction = '';
+            const rejectedAnswers = new Set();
+            let lastIssue = 'No valid alternative was returned';
             for (let attempt = 1; attempt <= 2; attempt++) {
                 const raw = await quizServiceChat([
                     { role: 'system', content: system },
-                    { role: 'user', content: `Row number: ${number}. Sibling rows: ${JSON.stringify(siblings)}. Forbidden answers: ${JSON.stringify(forbidden)}.${correction}` }
-                ], false, attempt === 2 ? 1024 : 768);
-                const parsed = parseTSV(raw, [number]);
-                const issues = parsed.ok
-                    ? qualityProblems(parsed.rows).concat(contentSafetyCheck(parsed.rows).issues)
-                    : [parsed.reason];
-                if (parsed.ok && forbidden.some(answer => compact(answer) === compact(parsed.rows[0][3])))
-                    issues.push(`Answer already used: ${parsed.rows[0][3]}`);
-                if (!issues.length) return parsed.rows[0];
-                correction = ` Correct these problems: ${issues.slice(0, 3).join(' | ')}. Previous output: ${raw.slice(0, 900)}`;
-                if (attempt === 2) throw new Error(`Could not replace repeated answer in row ${number}: ${issues[0]}`);
+                    { role: 'user', content: `Current row: ${JSON.stringify(current)}. Sibling rows: ${JSON.stringify(siblings)}. Forbidden answers: ${JSON.stringify(forbidden)}. Previously rejected answers: ${JSON.stringify([...rejectedAnswers])}. Return three NEW answers, not variations of the current answer.` }
+                ], true, attempt === 2 ? 1536 : 1280);
+                const parsedJSON = parseJSON(raw);
+                const candidates = Array.isArray(parsedJSON?.candidates) ? parsedJSON.candidates
+                    : Array.isArray(parsedJSON?.items) ? parsedJSON.items : [raw];
+                for (const candidate of candidates) {
+                    const parsed = typeof candidate === 'string' ? parseTSV(candidate, [number])
+                        : parseTSV(JSON.stringify([candidate]), [number]);
+                    if (!parsed.ok) { lastIssue = parsed.reason; continue; }
+                    const row = parsed.rows[0];
+                    const answer = compact(row[3]);
+                    rejectedAnswers.add(row[3]);
+                    if (forbiddenSet.has(answer)) { lastIssue = `Answer already used: ${row[3]}`; continue; }
+                    if (factual && usedClues.has(compact(row[1]))) { lastIssue = `Clue already used: ${row[1]}`; continue; }
+                    const issues = qualityProblems([row]).concat(contentSafetyCheck([row]).issues);
+                    if (issues.length) { lastIssue = issues[0]; continue; }
+                    return row;
+                }
             }
+            throw new Error(`Could not replace repeated answer in row ${number}: ${lastIssue}`);
         }
         async function reviewClues(rows, topic, sourceText, reviewed = []) {
             const locked = rows.map(([number, key, question, answer]) => ({ number: Number(number), key, question, locked_answer: answer }));
@@ -992,7 +1005,7 @@ Each question must be clear, accurate, safe and 10–25 words. Each clue must be
 ${usedClues.length ? 'Clues already in use: ' + JSON.stringify(usedClues) : ''}
 ${sourceRules(sourceText)}`;
             let issues = [];
-            for (let attempt = 1; attempt <= 2; attempt++) {
+            for (let attempt = 1; attempt <= 3; attempt++) {
                 const correction = issues.length ? '\nCorrect these problems: ' + issues.slice(0, 8).join(' | ') : '';
                 const raw = await quizServiceChat([
                     { role: 'system', content: system + correction },
@@ -1035,9 +1048,28 @@ ${sourceRules(sourceText)}`;
                         return rows;
                     })
             ));
-            const failed = settled.find(result => result.status === 'rejected');
-            if (failed) throw failed.reason;
-            const batches = settled.map(result => result.value);
+            const batches = settled.map(result => result.status === 'fulfilled' ? result.value : null);
+            const failedIndexes = settled.flatMap((result, index) => result.status === 'rejected' ? [index] : []);
+            // Retry only malformed model output; authentication and network errors
+            // should surface immediately instead of adding another long wait.
+            const serviceFailure = failedIndexes.find(index =>
+                !String(settled[index].reason?.message || '').startsWith('Could not generate this quiz batch'));
+            if (serviceFailure !== undefined) throw settled[serviceFailure].reason;
+            if (failedIndexes.length) {
+                renderThinking('Retrying incomplete quiz batches…');
+                const accepted = batches.filter(Boolean).flat();
+                const retries = await Promise.allSettled(failedIndexes.map(index =>
+                    draftQuizBatch(topic, sourceText, rowPlans[index], accepted).then(rows => {
+                        draftCache.batches[index] = rows;
+                        return rows;
+                    })
+                ));
+                retries.forEach((result, position) => {
+                    if (result.status === 'fulfilled') batches[failedIndexes[position]] = result.value;
+                });
+                const stillFailed = retries.find(result => result.status === 'rejected');
+                if (stillFailed) throw stillFailed.reason;
+            }
             function repeatedRows() {
                 const seen = new Map();
                 const conflicts = new Set();
@@ -1049,20 +1081,29 @@ ${sourceRules(sourceText)}`;
                 return [...conflicts];
             }
             async function generateReplacement(number) {
-                const replacement = await repairQuizRow(topic, sourceText, number, batches.flat());
-                return { number, replacement };
-            }
-            function applyReplacement({ number, replacement }) {
                 const base = (number - 1) % 8 + 1;
                 const batchIndex = Math.floor((base - 1) / 2);
-                batches[batchIndex] = batches[batchIndex].map(row => Number(row[0]) === number ? replacement : row);
+                try {
+                    const replacement = await repairQuizRow(topic, sourceText, number, batches.flat());
+                    return { number, batchIndex, replacement };
+                } catch (error) {
+                    if (!String(error?.message || '').startsWith('Could not replace repeated answer')) throw error;
+                    renderThinking('Rebuilding a quiz batch with fresh answers…');
+                    const accepted = batches.filter((_, index) => index !== batchIndex).flat();
+                    const batch = await draftQuizBatch(topic, sourceText, rowPlans[batchIndex], accepted);
+                    return { number, batchIndex, batch };
+                }
+            }
+            function applyReplacement({ number, batchIndex, replacement, batch }) {
+                batches[batchIndex] = batch || batches[batchIndex].map(row => Number(row[0]) === number ? replacement : row);
                 draftCache.batches[batchIndex] = batches[batchIndex];
-                if (number <= 16) draftCache.reviewed[Math.floor((base - 1) / 4)] = null;
+                const base = (number - 1) % 8 + 1;
+                draftCache.reviewed[Math.floor((base - 1) / 4)] = null;
             }
             const initialConflicts = repeatedRows();
             if (initialConflicts.length) {
                 renderThinking('Replacing repeated answers…');
-                const dirtyHalves = new Set(initialConflicts.filter(number => number <= 16)
+                const dirtyHalves = new Set(initialConflicts
                     .map(number => Math.floor(((number - 1) % 8) / 4)));
                 const stableRows = batches.flat().sort((a, b) => Number(a[0]) - Number(b[0]));
                 const earlyReviewFailures = [];
@@ -1071,7 +1112,9 @@ ${sourceRules(sourceText)}`;
                         .then(rows => { draftCache.reviewed[index] = rows; })
                         .catch(error => { earlyReviewFailures.push(error); }));
                 const repairSequence = async () => {
-                    for (const number of initialConflicts) applyReplacement(await generateReplacement(number));
+                    for (const number of initialConflicts) {
+                        if (repeatedRows().includes(number)) applyReplacement(await generateReplacement(number));
+                    }
                 };
                 const [repairOutcome] = await Promise.allSettled([
                     repairSequence(),
@@ -1080,7 +1123,7 @@ ${sourceRules(sourceText)}`;
                 if (repairOutcome.status === 'rejected') throw repairOutcome.reason;
                 if (earlyReviewFailures.length) throw earlyReviewFailures[0];
             }
-            for (let repair = 0; repair < 1; repair++) {
+            for (let repair = 0; repair < 4; repair++) {
                 const conflicts = repeatedRows();
                 if (!conflicts.length) break;
                 renderThinking('Fixing one repeated answer…');
