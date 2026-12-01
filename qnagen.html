@@ -443,6 +443,7 @@
         function updateThinkingText(message) { const el = $('[data-thinking-text]'); if (el) el.textContent = message; }
         function clearThinking() { chat.querySelectorAll('[data-thinking="1"]').forEach(node => node.remove()); }
         let lastGenerationArgs = null;
+        let draftCache = null;
         function renderError(message, allowRetry = true) {
             const node = document.createElement('div');
             node.className = 'alert alert-danger small fade-in-up';
@@ -725,14 +726,14 @@
             return content;
         }
 
-        async function krutrimChat(messages, jsonMode = false) {
+        async function krutrimChat(messages, jsonMode = false, tokenLimit = null) {
             const { endpoint, model, key } = connection;
             const headers = key
                 ? { 'Content-Type': 'application/json', 'X-User-Api-Key': key }
                 : { 'Content-Type': 'text/plain;charset=UTF-8' };
             const body = JSON.stringify({
                 model, messages, stream: true,
-                max_tokens: jsonMode ? AI_REVIEW_MAX_TOKENS : AI_DRAFT_MAX_TOKENS,
+                max_tokens: tokenLimit ?? (jsonMode ? AI_REVIEW_MAX_TOKENS : AI_DRAFT_MAX_TOKENS),
                 temperature: jsonMode ? 0.15 : 0.25,
                 reasoning_effort: 'low'
             });
@@ -756,19 +757,17 @@
                     if ([504, 524].includes(response.status)) {
                         throw new Error('The quiz service timed out (HTTP ' + response.status + '). Please retry in a moment.');
                     }
-                    if (response.status === 404) {
+                    const retryAfter = Number(response.headers.get('Retry-After'));
+                    if (attempt || ![429, 502, 503].includes(response.status) || retryAfter > 10) {
                         let detail = '';
                         try {
                             const payload = await response.json();
                             const providerError = payload.error;
                             detail = typeof providerError === 'string' ? providerError : providerError?.message || '';
-                        } catch { /* The Worker may have returned a non-JSON 404 page. */ }
-                        throw new Error('The quiz service returned HTTP 404. ' +
-                            (detail ? detail.slice(0, 200) : 'Check that the deployed Worker uses the Krutrim endpoint and gpt-oss-120b model.'));
-                    }
-                    const retryAfter = Number(response.headers.get('Retry-After'));
-                    if (attempt || ![429, 502, 503].includes(response.status) || retryAfter > 10) {
-                        throw new Error('The quiz service returned HTTP ' + response.status + '. Please retry later.');
+                        } catch { /* The service may have returned an HTML error page. */ }
+                        if (response.status === 413) throw new Error('The attachment is too large for the quiz service. Use fewer pages or images.');
+                        throw new Error('The quiz service returned HTTP ' + response.status + '. ' +
+                            (detail ? detail.slice(0, 200) : 'Please retry later.'));
                     }
                     delay = Math.max(delay, retryAfter * 1000 || 0);
                 } catch (error) {
@@ -934,7 +933,8 @@ ${sourceRules(sourceText)}`;
                 const user = `Return TSV rows numbered ${rowNumbers.join(', ')} in that order.`
                     + prior
                     + (correction ? `\nCorrect the previous batch: ${correction}` : '');
-                const raw = await krutrimChat([{ role: 'system', content: system }, { role: 'user', content: user }]);
+                const raw = await krutrimChat([{ role: 'system', content: system }, { role: 'user', content: user }], false,
+                    attempt === 2 ? 1536 : AI_DRAFT_MAX_TOKENS);
                 if (sourceText && /^INSUFFICIENT_SOURCE/i.test(raw.trim())) {
                     throw new Error('The attachment needs more distinct facts to make a full quiz. Add another page or image and try again.');
                 }
@@ -953,6 +953,36 @@ ${sourceRules(sourceText)}`;
                 }
             }
         }
+        async function repairQuizRow(topic, sourceText, number, rows) {
+            const base = (number - 1) % 8 + 1;
+            const siblingNumbers = [base, base + 8, base + 16].filter(value => value !== number);
+            const siblings = rows.filter(row => siblingNumbers.includes(Number(row[0])));
+            const forbidden = rows.filter(row => Number(row[0]) !== number).map(row => row[3]);
+            const factual = number <= 16;
+            const system = `Replace exactly one classroom quiz row about ${JSON.stringify(topic)} for ages 6+.
+Return only one tab-separated row with four columns: number, clue, question, answer. No Markdown.
+Keep the same category as the two sibling rows. ${factual
+                ? 'Write one clear, safe 10–25 word factual question with a new 1–2 word clue of at most 15 characters. Do not reveal the new answer or its distinctive words in the clue or question.'
+                : 'This is a distractor row: write Confuser in column two and None in column three. Choose a plausible but incorrect answer for the sibling category.'}
+Use a new answer that differs from every forbidden answer. Avoid adult, violent, frightening or divisive content.
+${sourceRules(sourceText)}`;
+            let correction = '';
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                const raw = await krutrimChat([
+                    { role: 'system', content: system },
+                    { role: 'user', content: `Row number: ${number}. Sibling rows: ${JSON.stringify(siblings)}. Forbidden answers: ${JSON.stringify(forbidden)}.${correction}` }
+                ], false, attempt === 2 ? 1024 : 768);
+                const parsed = parseTSV(raw, [number]);
+                const issues = parsed.ok
+                    ? qualityProblems(parsed.rows).concat(contentSafetyCheck(parsed.rows).issues)
+                    : [parsed.reason];
+                if (parsed.ok && forbidden.some(answer => compact(answer) === compact(parsed.rows[0][3])))
+                    issues.push(`Answer already used: ${parsed.rows[0][3]}`);
+                if (!issues.length) return parsed.rows[0];
+                correction = ` Correct these problems: ${issues.slice(0, 3).join(' | ')}. Previous output: ${raw.slice(0, 900)}`;
+                if (attempt === 2) throw new Error(`Could not replace repeated answer in row ${number}: ${issues[0]}`);
+            }
+        }
         async function reviewClues(rows, topic, sourceText, reviewed = []) {
             const locked = rows.map(([number, key, question, answer]) => ({ number: Number(number), key, question, locked_answer: answer }));
             const usedClues = reviewed.map(row => row[1]);
@@ -967,7 +997,7 @@ ${sourceRules(sourceText)}`;
                 const raw = await krutrimChat([
                     { role: 'system', content: system + correction },
                     { role: 'user', content: JSON.stringify(locked) }
-                ], true);
+                ], true, attempt === 2 ? 2048 : AI_REVIEW_MAX_TOKENS);
                 if (sourceText && /^INSUFFICIENT_SOURCE/i.test(raw.trim())) throw new Error('The attachment has insufficient facts for this quiz.');
                 const items = parseJSON(raw)?.items;
                 if (!Array.isArray(items) || items.length !== rows.length || items.some((item, i) =>
@@ -990,38 +1020,71 @@ ${sourceRules(sourceText)}`;
         /* =================== GENERATION PIPELINE =================== */
         async function generate(topic, items) {
             lastGenerationArgs = { topic, items };
-            const sourceText = await readAttachments(items);
+            const sourceText = draftCache?.topic === topic && draftCache.items === items
+                ? draftCache.sourceText : await readAttachments(items);
+            if (draftCache?.topic !== topic || draftCache.items !== items)
+                draftCache = { topic, items, sourceText, batches: Array(4).fill(null), reviewed: [null, null] };
             let draft = [];
             const pairs = [[1, 2], [3, 4], [5, 6], [7, 8]];
             const rowPlans = pairs.map(group => [...group, ...group.map(n => n + 8), ...group.map(n => n + 16)]);
             renderThinking('Writing four quiz batches in parallel…');
-            const batches = await Promise.all(rowPlans.map(numbers => draftQuizBatch(topic, sourceText, numbers, [])));
-            const answerOwners = new Map();
-            batches.forEach((batch, index) => batch.forEach(row => {
-                const answer = compact(row[3]);
-                if (!answerOwners.has(answer)) answerOwners.set(answer, []);
-                answerOwners.get(answer).push(index);
-            }));
-            const correctionIndexes = [...new Set([...answerOwners.values()].flatMap(owners => owners.slice(1)))];
-            if (correctionIndexes.length) {
-                renderThinking('Replacing repeated answers in parallel…');
-                const corrections = await Promise.all(correctionIndexes.map(index =>
-                    draftQuizBatch(topic, sourceText, rowPlans[index], batches.filter((_, other) => other !== index).flat())
-                ));
-                correctionIndexes.forEach((index, position) => { batches[index] = corrections[position]; });
-            }
-            for (let repair = 0; repair < 3; repair++) {
+            const settled = await Promise.allSettled(rowPlans.map((numbers, index) =>
+                draftCache.batches[index] ? Promise.resolve(draftCache.batches[index])
+                    : draftQuizBatch(topic, sourceText, numbers, []).then(rows => {
+                        draftCache.batches[index] = rows;
+                        return rows;
+                    })
+            ));
+            const failed = settled.find(result => result.status === 'rejected');
+            if (failed) throw failed.reason;
+            const batches = settled.map(result => result.value);
+            function repeatedRows() {
                 const seen = new Map();
-                let conflictIndex = -1;
+                const conflicts = new Set();
                 batches.forEach((batch, index) => batch.forEach(row => {
                     const answer = compact(row[3]);
-                    if (seen.has(answer) && conflictIndex < 0) conflictIndex = index;
-                    else if (!seen.has(answer)) seen.set(answer, index);
+                    if (seen.has(answer)) conflicts.add(Number(row[0]));
+                    else seen.set(answer, index);
                 }));
-                if (conflictIndex < 0) break;
+                return [...conflicts];
+            }
+            async function generateReplacement(number) {
+                const replacement = await repairQuizRow(topic, sourceText, number, batches.flat());
+                return { number, replacement };
+            }
+            function applyReplacement({ number, replacement }) {
+                const base = (number - 1) % 8 + 1;
+                const batchIndex = Math.floor((base - 1) / 2);
+                batches[batchIndex] = batches[batchIndex].map(row => Number(row[0]) === number ? replacement : row);
+                draftCache.batches[batchIndex] = batches[batchIndex];
+                if (number <= 16) draftCache.reviewed[Math.floor((base - 1) / 4)] = null;
+            }
+            const initialConflicts = repeatedRows();
+            if (initialConflicts.length) {
+                renderThinking('Replacing repeated answers…');
+                const dirtyHalves = new Set(initialConflicts.filter(number => number <= 16)
+                    .map(number => Math.floor(((number - 1) % 8) / 4)));
+                const stableRows = batches.flat().sort((a, b) => Number(a[0]) - Number(b[0]));
+                const earlyReviewFailures = [];
+                const earlyReviews = [0, 1].filter(index => !dirtyHalves.has(index) && !draftCache.reviewed[index])
+                    .map(index => reviewClues(stableRows.slice(index * 8, index * 8 + 8), topic, sourceText, [])
+                        .then(rows => { draftCache.reviewed[index] = rows; })
+                        .catch(error => { earlyReviewFailures.push(error); }));
+                const repairSequence = async () => {
+                    for (const number of initialConflicts) applyReplacement(await generateReplacement(number));
+                };
+                const [repairOutcome] = await Promise.allSettled([
+                    repairSequence(),
+                    Promise.all(earlyReviews)
+                ]);
+                if (repairOutcome.status === 'rejected') throw repairOutcome.reason;
+                if (earlyReviewFailures.length) throw earlyReviewFailures[0];
+            }
+            for (let repair = 0; repair < 1; repair++) {
+                const conflicts = repeatedRows();
+                if (!conflicts.length) break;
                 renderThinking('Fixing one repeated answer…');
-                batches[conflictIndex] = await draftQuizBatch(topic, sourceText, rowPlans[conflictIndex],
-                    batches.filter((_, index) => index !== conflictIndex).flat());
+                applyReplacement(await generateReplacement(conflicts[0]));
             }
             draft = batches.flat();
             draft.sort((a, b) => Number(a[0]) - Number(b[0]));
@@ -1032,13 +1095,20 @@ ${sourceRules(sourceText)}`;
                 uniqueAnswers.add(answer);
             }
             renderThinking('Checking clues and questions in parallel…');
-            const reviewed = await Promise.all([
-                reviewClues(draft.slice(0, 8), topic, sourceText, []),
-                reviewClues(draft.slice(8, 16), topic, sourceText, [])
-            ]);
+            const reviewResults = await Promise.allSettled([0, 1].map(index =>
+                draftCache.reviewed[index] ? Promise.resolve(draftCache.reviewed[index])
+                    : reviewClues(draft.slice(index * 8, index * 8 + 8), topic, sourceText, []).then(rows => {
+                        draftCache.reviewed[index] = rows;
+                        return rows;
+                    })
+            ));
+            const reviewFailure = reviewResults.find(result => result.status === 'rejected');
+            if (reviewFailure) throw reviewFailure.reason;
+            const reviewed = reviewResults.map(result => result.value);
             if (qualityProblems(reviewed.flat()).length) {
                 renderThinking('Resolving repeated clue labels…');
                 reviewed[1] = await reviewClues(draft.slice(8, 16), topic, sourceText, reviewed[0]);
+                draftCache.reviewed[1] = reviewed[1];
             }
             const finalRows = reviewed.flat();
             finalRows.push(...draft.slice(16));
@@ -1075,6 +1145,7 @@ ${sourceRules(sourceText)}`;
             const raw = $('#input').value.trim();
             if (!raw && !attachments.length) return;
             const items = attachments.slice();
+            draftCache = null;
             const topic = splitTopic(raw);
             renderUser((raw || 'Generate from attached material') + (items.length ? ` [${items.length} attachment(s)]` : ''));
             $('#input').value = ''; attachments = []; renderAttachmentPreviews();
