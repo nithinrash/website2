@@ -838,12 +838,30 @@
         }
         const wheelRowNumbers = Array.from({ length: 24 }, (_, i) => i + 1);
         function parseTSV(raw, rowNumbers = wheelRowNumbers) {
-            const lines = String(raw ?? '').replace(/^\s*```(?:tsv|text)?\s*/i, '').replace(/\s*```\s*$/i, '').trim().split(/\r?\n/);
+            const text = String(raw ?? '').trim();
+            const lines = text.replace(/^\s*```(?:tsv|text|json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim().split(/\r?\n/);
             const rows = [];
             for (const line of lines) {
-                const parts = line.split('\t');
-                if (parts.length >= 4 && /^\d+$/.test(parts[0].trim())) {
-                    rows.push([parts[0].trim(), parts[1].trim(), parts.slice(2, -1).join(' ').trim(), parts.at(-1).trim()]);
+                const separator = line.includes('\t') ? '\t' : line.includes('|') ? '|' : null;
+                if (!separator) continue;
+                const parts = line.split(separator).map(part => part.trim());
+                if (separator === '|' && !parts[0]) parts.shift();
+                if (separator === '|' && !parts.at(-1)) parts.pop();
+                if (parts.length >= 4 && /^\d+[.)]?$/.test(parts[0])) {
+                    rows.push([parts[0].replace(/\D/g, ''), parts[1], parts.slice(2, -1).join(' ').trim(), parts.at(-1)]);
+                }
+            }
+            if (!rows.length) {
+                const parsed = parseJSON(text);
+                const items = Array.isArray(parsed) ? parsed : parsed?.rows || parsed?.items;
+                if (Array.isArray(items)) for (const item of items) {
+                    if (Array.isArray(item) && item.length >= 4) rows.push(item.slice(0, 4).map(String));
+                    else if (item && typeof item === 'object') rows.push([
+                        String(item.number ?? item.row ?? ''),
+                        String(item.clue ?? item.keyword ?? item.key ?? ''),
+                        String(item.question ?? item.full_question ?? ''),
+                        String(item.answer ?? '')
+                    ]);
                 }
             }
             if (rows.length !== rowNumbers.length) return { ok: false, reason: `Expected ${rowNumbers.length} TSV rows; received ${rows.length}`, rows };
@@ -929,7 +947,10 @@ ${sourceRules(sourceText)}`;
                 }
                 if (!issues.length) return batch.rows;
                 correction = issues.slice(0, 4).join(' | ') + '\nPrevious output:\n' + raw;
-                if (attempt === 2) throw new Error('Could not generate this quiz batch after one correction: ' + issues[0]);
+                if (attempt === 2) {
+                    const preview = batch.rows.length ? '' : ' Model response: ' + raw.replace(/\s+/g, ' ').slice(0, 180);
+                    throw new Error('Could not generate this quiz batch after one correction: ' + issues[0] + preview);
+                }
             }
         }
         async function reviewClues(rows, topic, sourceText, reviewed = []) {
