@@ -405,7 +405,8 @@
         const CLOUDFLARE_AI_URL = 'https://hurup-groq-proxy.nkrash91.workers.dev';
         const MODEL = 'gpt-oss-120b';
         const AI_REQUEST_TIMEOUT_MS = 180000;
-        const AI_MAX_TOKENS = 1024;
+        const AI_DRAFT_MAX_TOKENS = 1024;
+        const AI_REVIEW_MAX_TOKENS = 1024;
         const STORAGE_KEY = 'HURUP_DEV_OVERRIDE_DATA';
         const TSV_HEADER = '#\tKeyword\tFull Question\tAnswer';
         const $ = selector => document.querySelector(selector);
@@ -730,7 +731,8 @@
                 ? { 'Content-Type': 'application/json', 'X-User-Api-Key': key }
                 : { 'Content-Type': 'text/plain;charset=UTF-8' };
             const body = JSON.stringify({
-                model, messages, stream: true, max_tokens: AI_MAX_TOKENS,
+                model, messages, stream: true,
+                max_tokens: jsonMode ? AI_REVIEW_MAX_TOKENS : AI_DRAFT_MAX_TOKENS,
                 temperature: jsonMode ? 0.15 : 0.25,
                 reasoning_effort: 'low'
             });
@@ -962,18 +964,37 @@ ${sourceRules(sourceText)}`;
             lastGenerationArgs = { topic, items };
             const sourceText = await readAttachments(items);
             const draft = [];
-            for (let first = 1; first <= 8; first += 2) {
-                const batch = (first + 1) / 2;
-                renderThinking(`Writing quiz questions (part ${batch} of 4)…`);
-                const numbers = [first, first + 1, first + 8, first + 9, first + 16, first + 17];
-                draft.push(...await draftQuizBatch(topic, sourceText, numbers, draft));
+            const draftPlans = [1, 3, 5, 7].map(first => ({
+                numbers: [first, first + 1, first + 8, first + 9, first + 16, first + 17]
+            }));
+            for (let start = 0; start < draftPlans.length; start += 2) {
+                const plans = draftPlans.slice(start, start + 2);
+                renderThinking(`Writing quiz questions (parts ${start + 1} and ${start + 2} of 4)…`);
+                const generatedBatches = await Promise.all(plans.map(plan =>
+                    draftQuizBatch(topic, sourceText, plan.numbers, draft)
+                ));
+                for (let i = 0; i < generatedBatches.length; i++) {
+                    let batch = generatedBatches[i];
+                    const usedAnswers = new Set(draft.map(row => compact(row[3])));
+                    if (batch.some(row => usedAnswers.has(compact(row[3])))) {
+                        renderThinking('Checking for repeated answers…');
+                        batch = await draftQuizBatch(topic, sourceText, plans[i].numbers, draft);
+                    }
+                    draft.push(...batch);
+                }
             }
             draft.sort((a, b) => Number(a[0]) - Number(b[0]));
-            const finalRows = [];
-            for (let start = 0; start < 16; start += 8) {
-                renderThinking(`Checking clues and questions (part ${start / 8 + 1} of 2)…`);
-                finalRows.push(...await reviewClues(draft.slice(start, start + 8), topic, sourceText, finalRows));
+            renderThinking('Checking clues and questions…');
+            const reviewGroups = [draft.slice(0, 8), draft.slice(8, 16)];
+            const reviewedGroups = await Promise.all(reviewGroups.map(rows =>
+                reviewClues(rows, topic, sourceText, [])
+            ));
+            let [firstReview, secondReview] = reviewedGroups;
+            if (qualityProblems([...firstReview, ...secondReview]).length) {
+                renderThinking('Resolving repeated clues…');
+                secondReview = await reviewClues(reviewGroups[1], topic, sourceText, firstReview);
             }
+            const finalRows = [...firstReview, ...secondReview];
             finalRows.push(...draft.slice(16));
             const structural = parseTSV(TSV_HEADER + '\n' + finalRows.map(r => r.join('\t')).join('\n'));
             if (!structural.ok) throw new Error(structural.reason);
