@@ -406,7 +406,7 @@
         const MODEL = 'gpt-oss-120b';
         const AI_REQUEST_TIMEOUT_MS = 180000;
         const AI_DRAFT_MAX_TOKENS = 1024;
-        const AI_REVIEW_MAX_TOKENS = 1024;
+        const AI_REVIEW_MAX_TOKENS = 2048;
         const STORAGE_KEY = 'HURUP_DEV_OVERRIDE_DATA';
         const TSV_HEADER = '#\tKeyword\tFull Question\tAnswer';
         const $ = selector => document.querySelector(selector);
@@ -897,12 +897,14 @@ In the first four rows write a clear, safe 10–25 word question with one factua
 In the final two rows put Confuser in column two and None in column three. Supply one plausible but incorrect answer for each category.
 All six answers must be distinct. Avoid adult, violent, frightening or divisive content.
 ${sourceRules(sourceText)}`;
-            const prior = accepted.map(row => row.slice(1));
             const usedAnswers = new Set(accepted.map(row => compact(row[3])));
+            const prior = accepted.length
+                ? `\nNever repeat these answer strings: ${JSON.stringify(accepted.map(row => row[3]))}. Use fresh categories, clues and answers.`
+                : '';
             let correction = '';
             for (let attempt = 1; attempt <= 2; attempt++) {
                 const user = `Return TSV rows numbered ${rowNumbers.join(', ')} in that order.`
-                    + (prior.length ? `\nAlready used rows (clue, question, answer): ${JSON.stringify(prior)}. Choose different categories, clues and answers.` : '')
+                    + prior
                     + (correction ? `\nCorrect the previous batch: ${correction}` : '');
                 const raw = await krutrimChat([{ role: 'system', content: system }, { role: 'user', content: user }]);
                 if (sourceText && /^INSUFFICIENT_SOURCE/i.test(raw.trim())) {
@@ -920,11 +922,11 @@ ${sourceRules(sourceText)}`;
                 if (attempt === 2) throw new Error('Could not generate this quiz batch after one correction: ' + issues[0]);
             }
         }
-        async function reviewClues(rows, topic, sourceText, reviewed) {
+        async function reviewClues(rows, topic, sourceText, reviewed = []) {
             const locked = rows.map(([number, key, question, answer]) => ({ number: Number(number), key, question, locked_answer: answer }));
             const usedClues = reviewed.map(row => row[1]);
-            const system = `Independently review these eight quiz questions about ${JSON.stringify(topic)} for children age 6+. Correct factual errors or vague clues while preserving each locked answer and its meaning. Never include the answer, a distinctive answer word, its alias or its abbreviation in the clue or question.
-Return JSON only: {"items":[{"number":1,"key":"Sony Console","question":"Which popular gaming console family did Sony introduce in the 1990s?"}]}. Include all eight actual input numbers in order.
+            const system = `Independently review these ${rows.length} quiz questions about ${JSON.stringify(topic)} for children age 6+. Correct factual errors or vague clues while preserving each locked answer and its meaning. Never include the answer, a distinctive answer word, its alias or its abbreviation in the clue or question.
+Return JSON only: {"items":[{"number":1,"key":"Sony Console","question":"Which popular gaming console family did Sony introduce in the 1990s?"}]}. Include all ${rows.length} actual input numbers in order.
 Each question must be clear, accurate, safe and 10–25 words. Each clue must be unique, at most 15 characters and 1–2 English words.
 ${usedClues.length ? 'Clues already in use: ' + JSON.stringify(usedClues) : ''}
 ${sourceRules(sourceText)}`;
@@ -958,38 +960,52 @@ ${sourceRules(sourceText)}`;
         async function generate(topic, items) {
             lastGenerationArgs = { topic, items };
             const sourceText = await readAttachments(items);
-            const draft = [];
+            let draft = [];
             const draftPlans = [1, 3, 5, 7].map(first => ({
                 numbers: [first, first + 1, first + 8, first + 9, first + 16, first + 17]
             }));
-            for (let start = 0; start < draftPlans.length; start += 2) {
-                const plans = draftPlans.slice(start, start + 2);
-                renderThinking(`Writing quiz questions (parts ${start + 1} and ${start + 2} of 4)…`);
-                const generatedBatches = await Promise.all(plans.map(plan =>
-                    draftQuizBatch(topic, sourceText, plan.numbers, draft)
-                ));
-                for (let i = 0; i < generatedBatches.length; i++) {
-                    let batch = generatedBatches[i];
-                    const usedAnswers = new Set(draft.map(row => compact(row[3])));
-                    if (batch.some(row => usedAnswers.has(compact(row[3])))) {
-                        renderThinking('Checking for repeated answers…');
-                        batch = await draftQuizBatch(topic, sourceText, plans[i].numbers, draft);
-                    }
-                    draft.push(...batch);
-                }
-            }
-            draft.sort((a, b) => Number(a[0]) - Number(b[0]));
-            renderThinking('Checking clues and questions…');
-            const reviewGroups = [draft.slice(0, 8), draft.slice(8, 16)];
-            const reviewedGroups = await Promise.all(reviewGroups.map(rows =>
-                reviewClues(rows, topic, sourceText, [])
+            renderThinking('Writing quiz questions in parallel…');
+            let generatedBatches = await Promise.all(draftPlans.map(plan =>
+                draftQuizBatch(topic, sourceText, plan.numbers, [])
             ));
-            let [firstReview, secondReview] = reviewedGroups;
-            if (qualityProblems([...firstReview, ...secondReview]).length) {
-                renderThinking('Resolving repeated clues…');
-                secondReview = await reviewClues(reviewGroups[1], topic, sourceText, firstReview);
+            const answerOwners = new Map();
+            generatedBatches.forEach((batch, batchIndex) => {
+                for (const row of batch) {
+                    const answer = compact(row[3]);
+                    if (!answerOwners.has(answer)) answerOwners.set(answer, []);
+                    answerOwners.get(answer).push(batchIndex);
+                }
+            });
+            // Keep the first occurrence of each answer and regenerate only later
+            // batches that collide. This avoids needless correction calls.
+            const correctionBatches = new Set(
+                [...answerOwners.values()]
+                    .filter(owners => owners.length > 1)
+                    .flatMap(owners => owners.slice(1))
+            );
+            if (correctionBatches.size) {
+                renderThinking('Correcting repeated answers in parallel…');
+                const accepted = generatedBatches
+                    .filter((_, index) => !correctionBatches.has(index))
+                    .flat();
+                const correctionIndexes = [...correctionBatches];
+                const corrections = await Promise.all(correctionIndexes.map(index =>
+                    draftQuizBatch(topic, sourceText, draftPlans[index].numbers, accepted)
+                ));
+                correctionIndexes.forEach((index, correctionIndex) => {
+                    generatedBatches[index] = corrections[correctionIndex];
+                });
             }
-            const finalRows = [...firstReview, ...secondReview];
+            for (const batch of generatedBatches) draft.push(...batch);
+            draft.sort((a, b) => Number(a[0]) - Number(b[0]));
+            const uniqueAnswers = new Set();
+            for (const row of draft) {
+                const answer = compact(row[3]);
+                if (uniqueAnswers.has(answer)) throw new Error(`The AI repeated the answer "${row[3]}" across parallel batches. Retry generation.`);
+                uniqueAnswers.add(answer);
+            }
+            renderThinking('Checking clues and questions…');
+            const finalRows = await reviewClues(draft.slice(0, 16), topic, sourceText, []);
             finalRows.push(...draft.slice(16));
             const structural = parseTSV(TSV_HEADER + '\n' + finalRows.map(r => r.join('\t')).join('\n'));
             if (!structural.ok) throw new Error(structural.reason);
