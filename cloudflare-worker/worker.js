@@ -1,13 +1,13 @@
 /**
  * Hurup AI Proxy — Cloudflare Worker
  *
- * Forwards chat completions to BharatRouter using the Worker's production secret.
+ * Forwards chat completions to Krutrim using the Worker's production secret.
  *
  * SETUP:
  *   1. Create a Cloudflare Worker (e.g. "hurup-ai-proxy")
  *   2. Paste this code into the worker editor
  *   3. Add a production secret (Settings → Variables and Secrets):
- *        BHARATROUTER_API_KEY = <your-BharatRouter-key>
+ *        KRUTRIM_API_KEY = <your-default-krutrim-token>
  *   4. Deploy
  *
  * HOW IT WORKS:
@@ -18,7 +18,7 @@
  *     Access-Control-Allow-Origin: * so any origin can call it.
  */
 
-const AI_ENDPOINT = 'https://api.bharatrouter.com/v1/chat/completions';
+const AI_ENDPOINT = 'https://cloud.olakrutrim.com/v1/chat/completions';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -39,7 +39,7 @@ export default {
     }
 
     const userKey = (request.headers.get('X-User-Api-Key') || '').trim();
-    const apiKey = userKey || (env.BHARATROUTER_API_KEY || '').trim();
+    const apiKey = userKey || (env.KRUTRIM_API_KEY || '').trim();
 
     if (!apiKey) {
       return jsonResponse(503, {
