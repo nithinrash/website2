@@ -1,38 +1,35 @@
 /**
  * Hurup AI Proxy — Cloudflare Worker
- * 
- * Production-stable proxy that forwards chat completion requests to Krutrim Cloud.
- * Handles CORS so GitHub Pages (or any origin) can call it safely.
+ *
+ * Forwards chat completions to BharatRouter using the Worker's production secret.
  *
  * SETUP:
  *   1. Create a Cloudflare Worker (e.g. "hurup-ai-proxy")
  *   2. Paste this code into the worker editor
- *   3. Add an environment variable (Settings → Variables):
- *        KRUTRIM_API_KEY = <your-default-krutrim-token>
+ *   3. Add a production secret (Settings → Variables and Secrets):
+ *        BHARATROUTER_API_KEY = <your-BharatRouter-key>
  *   4. Deploy
  *
  * HOW IT WORKS:
  *   - Client POSTs to this worker with the same body it would send to Krutrim.
- *   - If the client sends an `X-User-Api-Key` header, that key is used instead
- *     of the worker's default key. The key never touches the browser's
- *     Authorization header (avoiding CORS preflight issues with custom auth).
+ *   - An optional X-User-Api-Key header overrides the Worker secret. Browsers
+ *     preflight requests with this header.
  *   - The worker forwards to Krutrim, streams the response back, and adds
  *     Access-Control-Allow-Origin: * so any origin can call it.
  */
 
-const KRUTRIM_ENDPOINT = 'https://cloud.olakrutrim.com/v1/chat/completions';
+const AI_ENDPOINT = 'https://api.bharatrouter.com/v1/chat/completions';
 
-// Allowed origins — use '*' for public, or lock down to your domain
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, X-User-Api-Key, Authorization',
+  'Access-Control-Expose-Headers': 'Retry-After',
   'Access-Control-Max-Age': '86400',
 };
 
 export default {
   async fetch(request, env) {
-    // Handle CORS preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -41,50 +38,64 @@ export default {
       return jsonResponse(405, { error: 'Method not allowed. Use POST.' });
     }
 
-    // Determine which API key to use:
-    // 1. Client-supplied key via X-User-Api-Key header (personal key)
-    // 2. Worker's default key from environment variable
     const userKey = (request.headers.get('X-User-Api-Key') || '').trim();
-    const apiKey = userKey || (env.KRUTRIM_API_KEY || '').trim();
+    const apiKey = userKey || (env.BHARATROUTER_API_KEY || '').trim();
 
     if (!apiKey) {
-      return jsonResponse(500, {
-        error: 'No API key configured. Set KRUTRIM_API_KEY in the worker environment or send X-User-Api-Key header.'
+      return jsonResponse(503, {
+        error: 'Quiz generation is unavailable because the site owner has not configured the Worker secret.'
       });
     }
 
     let body;
     try {
       body = await request.text();
-      JSON.parse(body); // validate it's JSON
+      const payload = JSON.parse(body);
+      if (!Array.isArray(payload?.messages) || payload.messages.length === 0) {
+        return jsonResponse(400, { error: 'A chat request must contain messages.' });
+      }
     } catch {
       return jsonResponse(400, { error: 'Invalid JSON body.' });
     }
 
     // Forward to Krutrim
     try {
-      const upstream = await fetch(KRUTRIM_ENDPOINT, {
+      const upstream = await fetch(AI_ENDPOINT, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${apiKey}`,
         },
         body,
+        signal: request.signal,
       });
 
-      // Clone response with CORS headers
-      const responseBody = await upstream.text();
       const responseHeaders = new Headers(CORS_HEADERS);
-      responseHeaders.set('Content-Type', upstream.headers.get('Content-Type') || 'application/json');
+      const retryAfter = upstream.headers.get('Retry-After');
+      if (retryAfter) responseHeaders.set('Retry-After', retryAfter);
+      const contentType = upstream.headers.get('Content-Type') || '';
+      responseHeaders.set('Cache-Control', 'no-store');
 
-      return new Response(responseBody, {
+      // Gateway failures sometimes contain HTML. Return a readable error while
+      // preserving the status code for clients deciding whether to retry.
+      if (!upstream.ok && !contentType.toLowerCase().includes('json')) {
+        upstream.body?.cancel().catch(() => {});
+        responseHeaders.set('Content-Type', 'application/json');
+        const error = upstream.status === 524
+          ? 'The AI provider took too long to respond (HTTP 524).'
+          : `The AI provider returned HTTP ${upstream.status}.`;
+        return new Response(JSON.stringify({ error }), { status: upstream.status, headers: responseHeaders });
+      }
+
+      // Forward chunks as they arrive, including Server-Sent Events when the
+      // client requests a streaming completion.
+      responseHeaders.set('Content-Type', contentType || 'application/json');
+      return new Response(upstream.body, {
         status: upstream.status,
         headers: responseHeaders,
       });
-    } catch (err) {
-      return jsonResponse(502, {
-        error: `Upstream error: ${err.message || 'Failed to reach Krutrim Cloud'}`
-      });
+    } catch {
+      return jsonResponse(502, { error: 'The quiz service could not connect to the AI provider.' });
     }
   },
 };
